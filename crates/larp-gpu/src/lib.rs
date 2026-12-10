@@ -21,6 +21,7 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod amdgen;
+mod copypool;
 mod askwhy;
 mod texheap;
 mod barriers;
