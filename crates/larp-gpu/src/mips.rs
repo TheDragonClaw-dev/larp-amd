@@ -544,6 +544,200 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Ops a drain took and could not send yet ([`ready_now`]): back at the head
+/// of the queue, ahead of every op queued since, in their order.
+pub(crate) fn put_back(mut deferred: Vec<Op>) {
+    if deferred.is_empty() {
+        return;
+    }
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    deferred.append(&mut ops);
+    *ops = deferred;
+}
+
+/// Whether `hosted`'s texture is settled: made, or refused for want of
+/// memory (it never will be).
+fn settled(hosted: &Hosted) -> bool {
+    hosted.made().is_some() || hosted.unmade()
+}
+
+/// A drain's ops split into those it sends now and those that wait for a
+/// later drain, each list in order; all of them now without the texture
+/// makers ([`makers`]). A loaded texture's ops never wait: its texture is
+/// made here, at the drain. The title's resource objects name it and its
+/// lists use it from the next submission on, filled and in its resting
+/// state (`Host::mips_send`, `HostList::own_use`); letting its upload wait
+/// too ended a run in a device hang (`DXGI_ERROR_DEVICE_HUNG`) in the
+/// title's indirect compute 0.25 s after a hand-out. Any other op waits
+/// while a texture it names is
+/// not made yet (it is handed to the texture makers, [`make_soon`]), and so
+/// does every later op that names a texture or a handle an op waiting
+/// before it names: a handle's textures, copies and exchanges keep their
+/// order, and the handle shows the texture it showed until its exchange is
+/// sent (`crate::texevents::handle_shows`). A drain sends at most
+/// [`ops_per_send`] ops; the rest wait, in order, for the next drains.
+pub(crate) fn ready_now(ops: Vec<Op>) -> (Vec<Op>, Vec<Op>) {
+    if makers().is_none() {
+        return (ops, Vec::new());
+    }
+    let most = ops_per_send();
+    let (mut now, mut later) = (Vec::with_capacity(ops.len().min(most)), Vec::new());
+    let mut blocked: BTreeSet<usize> = BTreeSet::new();
+    let mut blocked_handles: BTreeSet<u64> = BTreeSet::new();
+    let key = |h: &Arc<Hosted>| Arc::as_ptr(h) as usize;
+    for op in ops {
+        let (names, handle): (Vec<&Arc<Hosted>>, Option<u64>) = match &op {
+            Op::Upload { into, .. } => (vec![into], None),
+            Op::Copy { from, into, .. } => (vec![from, into], None),
+            Op::Shows { handle, hosted } => (vec![hosted], Some(*handle)),
+        };
+        let mut waits = handle.is_some_and(|h| blocked_handles.contains(&h));
+        // Past the drain's share, every op waits but a loaded texture's,
+        // which never does.
+        if now.len() >= most && !names.iter().any(|h| h.loaded()) {
+            waits = true;
+        }
+        for h in &names {
+            if blocked.contains(&key(h)) {
+                waits = true;
+            } else if h.loaded() {
+                let _ = h.texture(crate::texevents::Maker::Drain);
+            } else if !settled(h) {
+                make_soon(h);
+                waits = true;
+            }
+        }
+        if waits {
+            blocked.extend(names.iter().map(|h| key(h)));
+            blocked_handles.extend(handle);
+            later.push(op);
+        } else {
+            now.push(op);
+        }
+    }
+    (now, later)
+}
+
+/// The most ops one drain sends ([`ready_now`]): `LARP_MIPS_OPS_PER_SEND`
+/// (`options.ini` `mips_ops_per_send`; 16 or more, default 256). Once a
+/// burst's textures were made, the ops waiting for them went in one drain,
+/// up to 2,686 at once, 7 to 18 ms of the submission's thread in one frame
+/// (984 ops took 6.6 ms). A drain now sends its share, about 1.7 ms, and
+/// the rest go at the next ones (several a frame): a burst's finer levels
+/// show a few frames later, and no frame takes them all.
+fn ops_per_send() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_MIPS_OPS_PER_SEND").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(256, |n| n.max(16))
+    })
+}
+
+/// The textures handed to the makers and not taken by one yet (by address:
+/// the queue holds each, so no other takes its address meanwhile): a texture
+/// a drain finds not made again is not handed twice.
+static HANDED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+/// How many threads make the streamed levels' host textures; 0: none.
+///
+/// Experimental switch `LARP_EXP_TEXTURE_MAKERS` (read once; `options.ini`
+/// `exp_texture_makers`):
+/// - unset or `1` (on, the default): `LARP_TEXTURE_MAKERS` threads
+///   (`options.ini` `texture_makers`; 1 to 8, default a sixth of the CPU's
+///   threads, 1 to 4: 2 on 12 threads, 1 on 8 or fewer) make the textures
+///   below normal priority, and a drain sends only what is made, at most
+///   [`ops_per_send`] ops;
+/// - `0` or `off`: a drain makes each texture it sends and sends every op, as
+///   before.
+fn maker_count() -> usize {
+    if std::env::var("LARP_EXP_TEXTURE_MAKERS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")) {
+        return 0;
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::env::var("LARP_TEXTURE_MAKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(default_makers(threads), |n| n.clamp(1, 8))
+}
+
+/// The default texture makers on a CPU of `threads` hardware threads: a
+/// sixth of them, 1 to 4.
+fn default_makers(threads: usize) -> usize {
+    (threads / 6).clamp(1, 4)
+}
+
+/// The texture makers' queue, started at the first use; `None` with none.
+///
+/// A host texture costs about 1 ms to make (the allocator's piece
+/// and the driver's CreatePlacedResource), and the title streams levels in
+/// bursts of about 1,000 at once (a gunfight's end, a first sight of
+/// something). The storage workers made them before each request's
+/// completion, so the title's streaming, which its frames wait for, took
+/// them all; then a drain waited for the rest. Here a few threads below
+/// normal priority make them in turn, and a drain sends only the changes
+/// whose textures are made ([`ready_now`]): a texture shows its finer levels
+/// some frames later in a burst, and no frame waits for one.
+fn makers() -> Option<&'static Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>> {
+    static MAKERS: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>>> = std::sync::OnceLock::new();
+    MAKERS
+        .get_or_init(|| {
+            let count = maker_count();
+            if count == 0 {
+                return None;
+            }
+            let (send, receive) = std::sync::mpsc::channel::<Arc<Hosted>>();
+            let receive = Arc::new(Mutex::new(receive));
+            let mut started = 0;
+            for i in 0..count {
+                let receive = receive.clone();
+                let work = move || {
+                    crate::host::frame_thread();
+                    // SAFETY: a plain call on this thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    loop {
+                        let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(hosted) = next else { break };
+                        HANDED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(Arc::as_ptr(&hosted) as usize));
+                        if !settled(&hosted) {
+                            let _ = hosted.texture(crate::texevents::Maker::Thread);
+                        }
+                    }
+                };
+                match std::thread::Builder::new().name(format!("larp-textures-make-{i}")).spawn(work) {
+                    Ok(_) => started += 1,
+                    Err(e) => tracing::warn!("mips: texture maker {i} not started: {e}"),
+                }
+            }
+            if started == 0 {
+                tracing::warn!("mips: no texture maker started: the threads that land reads make the textures");
+                return None;
+            }
+            tracing::info!("mips: {started} texture makers; drains send only the changes whose textures are made");
+            Some(Mutex::new(send))
+        })
+        .as_ref()
+}
+
+/// `hosted`'s texture is made by a texture maker ([`makers`]), or here when
+/// there is none.
+fn make_soon(hosted: &Arc<Hosted>) {
+    match makers() {
+        Some(send) => {
+            if !HANDED.lock().unwrap_or_else(|e| e.into_inner()).insert(Arc::as_ptr(hosted) as usize) {
+                return;
+            }
+            if send.lock().unwrap_or_else(|e| e.into_inner()).send(hosted.clone()).is_err() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
+        }
+        None => {
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
+        }
+    }
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
@@ -1082,6 +1276,16 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            // With the texture makers ([`makers`]), the change's host texture
+            // is handed to them here, not made by the drain that sends its
+            // upload (`Host::mips_send`): a burst of streamed levels (the
+            // start of a drive, leaving an interior) had the submission
+            // thread make 600 to 865 textures in one drain, 12 to 14 ms of a
+            // 22 to 31 ms hitch. The request completes without waiting for
+            // it.
+            if d.upload.is_some() && makers().is_some() {
+                make_soon(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1750,6 +1954,18 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod maker_tests {
+    use super::default_makers;
+
+    /// The default number of texture makers follows the CPU, never 0.
+    #[test]
+    fn texture_makers_follow_the_cpu() {
+        let got: Vec<usize> = [1, 4, 6, 8, 12, 16, 24, 32].map(default_makers).to_vec();
+        assert_eq!(got, [1, 1, 1, 1, 2, 2, 4, 4]);
+    }
 }
 
 #[cfg(test)]

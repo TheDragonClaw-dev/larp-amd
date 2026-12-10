@@ -494,7 +494,8 @@ static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
-    /// The texture thread, before it reads the levels' bytes.
+    /// The texture thread, before it reads the levels' bytes; or, for a
+    /// mip handle's change, a texture maker (`crate::mips` `makers`).
     Thread = 0,
     /// A drain: its upload, or the read the texture thread had not
     /// reached.
@@ -544,6 +545,13 @@ impl Hosted {
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
+    }
+
+    /// A loaded texture's ([`Hosted::for_loaded`]): the title's own resource
+    /// objects name it, and its lists use it from the submission after its
+    /// hand-out on, in its resting state.
+    pub(crate) fn loaded(&self) -> bool {
+        self.rest.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0 != 0
     }
 
     /// The host's description of it.
