@@ -59,6 +59,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
 | `LARP_DSTORAGE_FILE_READS` | `<1..64>` | worker count | Caps simultaneous DirectStorage archive reads independently of decompression. Try `2` for a game installed on a slow SSD or hard disk. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |
+| `LARP_EXP_DECODE_SLOTS` | `0`/`off` to disable (takes effect on restart) | on | Experimental: at most `LARP_DSTORAGE_DECODES` DirectStorage decodes (zlib inflate, BCPack unpack) run at once, each at below-normal priority, so a streaming burst doesn't crowd the title's threads off the CPU. Detail can arrive a little later. |
+| `LARP_DSTORAGE_DECODES` | `<1..32>` | a third of the logical processors (1 to 8) | Decodes at once with `LARP_EXP_DECODE_SLOTS` on. |
 | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | `1` prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. |
 | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
 | `LARP_MEMORY_ORPHANS` | `0`, `1` | `0` | Experimental (#468): releases the host copies of buffers the game has freed that only the address table of memory-reading shaders still holds, once idle for 8 frames, instead of keeping them until all 1,023 numbers are in use. Not yet checked in play; the `memory:` lines in the log (once a minute) show what it lets go. |
