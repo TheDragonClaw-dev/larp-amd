@@ -1,3 +1,21 @@
+> [!WARNING]
+> **This is the `experimental` branch of an unofficial fork:** upstream [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) `main`, plus eight experimental fixes for stutters and hitches, each also offered upstream as its own pull request. It is not an official larp-amd release. Report problems with it [on this fork](https://github.com/TheDragonClaw-dev/larp-amd/issues), not upstream.
+>
+> **Download:** see [Releases](https://github.com/TheDragonClaw-dev/larp-amd/releases): `larp.exe` and the launcher files to drop into the official 4.6.1 package.
+>
+> | Fix | Switch (`0` or `off` turns it off) | Against | Pull request |
+> |---|---|---|---|
+> | Log written on its own thread | `LARP_EXP_LOG_THREAD` | freezes when the disk is busy | [#1020](https://github.com/iceboerg00/larp-amd/pull/1020) |
+> | Overlapped archive reads | `LARP_EXP_OVERLAPPED_READS` | stutter while streaming from disk | [#1021](https://github.com/iceboerg00/larp-amd/pull/1021) |
+> | Capped decodes, below normal priority | `LARP_EXP_DECODE_SLOTS` | stutter in gunfights and while aiming | not yet submitted |
+> | Several texture threads | `LARP_EXP_DETILE_THREADS` | stutter when zooming in | not yet submitted |
+> | Texture makers | `LARP_EXP_TEXTURE_MAKERS` | stutter while driving into new areas | not yet submitted |
+> | Upload memory made ahead | `LARP_EXP_UPLOAD_AHEAD` | long freezes in streaming bursts | not yet submitted |
+> | Scope copy pool | `LARP_EXP_COPY_POOL` | stutter when panning or zooming a scope | [#1022](https://github.com/iceboerg00/larp-amd/pull/1022) |
+> | Heaps made ahead (`on`, `pc`, `off`) | `LARP_EXP_HEAPS_AHEAD` | stalls when larp needs new memory | not yet submitted |
+>
+> All are on by default here. With the release's launcher, `options.ini` turns each on or off (`exp_*` lines at its end). Every switch is described in [docs/environment-variables.md](docs/environment-variables.md). Results from other hardware are especially welcome.
+
 # larp-amd
 
 larp is a compatibility layer that runs Xbox Series titles natively on Windows, from files you supply. **larp-amd** is a fork of it that runs well on **AMD Radeon** cards (RX 6000, RX 7000, RX 9000), and it works on NVIDIA and Intel too.
