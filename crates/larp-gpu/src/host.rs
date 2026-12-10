@@ -7367,7 +7367,11 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
+        // With the texture makers, only the ops whose textures are made go
+        // now; the rest wait, in order, for a later drain
+        // (`crate::mips::ready_now`).
+        let (ops, later) = crate::mips::ready_now(crate::mips::take());
+        crate::mips::put_back(later);
         if ops.is_empty() {
             return;
         }
