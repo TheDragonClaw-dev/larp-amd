@@ -975,7 +975,7 @@ fn read_late(late: &Late, by_drain: bool) {
 fn texture_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        if std::env::var("LARP_EXP_DETILE_THREADS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")) {
+        if !detile_threads() {
             return 1;
         }
         let set = std::env::var("LARP_TEXTURE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
@@ -986,10 +986,25 @@ fn texture_threads() -> usize {
     })
 }
 
+/// Whether `LARP_EXP_DETILE_THREADS` is on ([`texture_threads`]): unless
+/// `0` or `off`.
+fn detile_threads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_EXP_DETILE_THREADS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")))
+}
+
 /// The default texture threads on a CPU of `threads` hardware threads: a
 /// quarter of them, 1 to 4.
 fn default_texture_threads(threads: usize) -> usize {
     (threads / 4).clamp(1, 4)
+}
+
+/// Helper threads for a drain with `unread` uploads to read
+/// ([`read_at_drain`]): none with the switch off, so the drain reads alone
+/// as before (one texture thread is still [`texture_threads`]' 1 then);
+/// otherwise up to `threads`, one fewer than the uploads.
+fn drain_helpers(on: bool, threads: usize, unread: usize) -> usize {
+    if on { threads.min(unread.saturating_sub(1)) } else { 0 }
 }
 
 /// Hands `late` to the texture threads ([`texture_threads`]), started at
@@ -1034,13 +1049,14 @@ const DRAIN_SPREAD_BYTES: u64 = 4 << 20;
 
 /// The drain's reads of the uploads the texture threads have not finished
 /// ([`take`]). One at a time on the submission's thread, unless there are
-/// several and they hold over [`DRAIN_SPREAD_BYTES`]: then the drain and up
-/// to [`texture_threads`] helpers take them in turn. Each read settles its
+/// several and they hold over [`DRAIN_SPREAD_BYTES`] with the switch on: then
+/// the drain and up to [`texture_threads`] helpers take them in turn
+/// ([`drain_helpers`]). Each read settles its
 /// own upload ([`read_late`]), so any order and any thread will do; the
 /// drain still returns only once all of them are read.
 fn read_at_drain(unread: &[Arc<Late>]) {
     let bytes: u64 = unread.iter().map(|l| l.shape.size as u64).sum();
-    let helpers = texture_threads().min(unread.len().saturating_sub(1));
+    let helpers = drain_helpers(detile_threads(), texture_threads(), unread.len());
     if helpers == 0 || bytes < DRAIN_SPREAD_BYTES {
         for late in unread {
             read_late(late, true);
@@ -5002,5 +5018,17 @@ mod thread_tests {
     fn texture_threads_follow_the_cpu() {
         let got: Vec<usize> = [1, 2, 4, 6, 8, 12, 16, 32].map(default_texture_threads).to_vec();
         assert_eq!(got, [1, 1, 1, 1, 2, 3, 4, 4]);
+    }
+
+    /// Off, a drain reads alone, even with its one texture thread; on, it
+    /// takes up to the texture threads as helpers, one fewer than its uploads.
+    #[test]
+    fn drain_helpers_only_with_the_switch_on() {
+        assert_eq!(drain_helpers(false, 1, 10), 0);
+        assert_eq!(drain_helpers(true, 1, 10), 1);
+        assert_eq!(drain_helpers(true, 3, 10), 3);
+        assert_eq!(drain_helpers(true, 3, 2), 1);
+        assert_eq!(drain_helpers(true, 3, 1), 0);
+        assert_eq!(drain_helpers(true, 3, 0), 0);
     }
 }
