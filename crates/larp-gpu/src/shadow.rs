@@ -2178,6 +2178,17 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
+    /// Bytes past `len` that a buffer object's copy whose buffer came from
+    /// the pool (`crate::copypool`) has zeroed at its first upload, to the
+    /// buffer's end (`len` on 64 KiB). A shader may read past the object's
+    /// last byte up to there ([`Shadow::room`]); a new buffer holds zeros
+    /// there, a recycled one the last copy's bytes. The card copies the
+    /// zeros (`Host`'s zeroed buffer, [`OwnedSend::tail`]): the upload
+    /// carries the object's bytes only.
+    fn first_tail(&self) -> u64 {
+        first_tail_of(self.len, self.recycled && self.uploaded.is_some())
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
     /// object this is the copy of.
     #[cfg(feature = "diagnostics")]
@@ -3790,6 +3801,10 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Bytes after `len` to zero in `copy`, a recycled copy's first upload
+    /// ([`Shadow::first_tail`]): the caller copies them from `Host`'s zeroed
+    /// buffer, in the same batch.
+    pub(crate) tail: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -3966,7 +3981,8 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    let tail = if matches!(why, Upload::First) { shadow.first_tail() } else { 0 };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4620,6 +4636,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
     }
 }
 
+/// [`Shadow::first_tail`]: for a recycled buffer object's copy, its buffer
+/// ([`Shadow::uploaded_copy`], `len` on 64 KiB) past `len`; else nothing.
+fn first_tail_of(len: u64, recycled_object: bool) -> u64 {
+    if recycled_object { len.next_multiple_of(1 << 16) - len } else { 0 }
+}
+
 thread_local! {
     /// This thread's copies are made new, not from the pool (`lookup`, a
     /// recycled copy with no first upload).
@@ -4966,6 +4988,17 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recycled_objects_first_upload_zeroes_to_its_buffers_end() {
+        // A new buffer's tail is zeros already.
+        assert_eq!(first_tail_of(100, false), 0);
+        // A recycled one's holds the last copy's bytes: zeroed to the
+        // buffer's end (the object's length on 64 KiB).
+        assert_eq!(first_tail_of(100, true), (1 << 16) - 100);
+        assert_eq!(first_tail_of((1 << 16) + 1, true), (1 << 16) - 1);
+        assert_eq!(first_tail_of(1 << 16, true), 0);
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.

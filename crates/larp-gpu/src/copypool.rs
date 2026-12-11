@@ -26,8 +26,10 @@
 //!   back is zeroed through its mapping, on the pool's thread, before it is
 //!   taken again.
 //! - [`Kind::Card`]: an uploaded copy of a buffer object
-//!   (`Host::uav_buffer`). Its first upload writes all of it before any list
-//!   can read it; a recycled one that gets no first upload is made again new
+//!   (`Host::uav_buffer`). Its first upload writes the object's bytes, and
+//!   the card zeroes the rest of the buffer in the same batch (a shader may
+//!   read up to the buffer's end: `Shadow::first_tail`), before any list can
+//!   read it; a recycled one that gets no first upload is made again new
 //!   (`crate::shadow` `lookup`).
 //!
 //! Copies of memory the GPU owns, windows, the fed heap's and pieces are not
@@ -40,7 +42,7 @@
 //!   before.
 //! - `LARP_COPY_POOL_MB`: the most memory kept unused in the pool, in MiB,
 //!   for each kind (the PC's memory, and the card's): 16 to 4096, default
-//!   256. The pool holds about what the busiest second of the last minute
+//!   128. The pool holds about what the busiest second of the last minute
 //!   took (64 MiB while panning a scope) and lets the rest go after
 //!   [`IDLE`]; this caps it.
 
@@ -90,14 +92,14 @@ fn on() -> bool {
 }
 
 /// The most idle bytes kept per kind: `LARP_COPY_POOL_MB`, 16 to 4096,
-/// default 256.
+/// default 128.
 fn most_idle() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("LARP_COPY_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(256, |mb| mb.clamp(16, 4096))
+            .map_or(128, |mb| mb.clamp(16, 4096))
             << 20
     })
 }
@@ -380,8 +382,8 @@ mod tests {
 
     #[test]
     fn stock_follows_the_busiest_second_within_the_caps() {
-        // The default cap (256 MiB a kind): 1,024 of 64 KiB, at least 128 of
-        // anything.
+        // The default cap (128 MiB a kind; 64 MiB a size): 1,024 of 64 KiB,
+        // at least 128 of anything.
         assert_eq!(most_of(64 << 10), 1024);
         assert_eq!(most_of(4 << 20), MOST_PER_SIZE);
         let mut s = Size::default();

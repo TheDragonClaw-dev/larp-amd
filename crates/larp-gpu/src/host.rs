@@ -232,6 +232,33 @@ pub(crate) struct CopyUp {
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
 /// `ID3D12Resource` COM pointers per copy.
+/// A buffer in the card's memory of 64 KiB, made zeroed and never written:
+/// where recycled copies' tails are copied from (`crate::shadow::OwnedSend::tail`).
+/// `None` if it could not be made (said once; those tails keep the last
+/// copy's bytes).
+fn zeros(host: &Host) -> Option<&'static ID3D12Resource> {
+    static ZEROS: OnceLock<Option<KeptResource>> = OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let made = host.uav_buffer(Pool::Copies, 1 << 16);
+            if made.is_none() {
+                tracing::warn!(
+                    "no zeroed buffer for reused copies' tails: they keep the last copy's bytes"
+                );
+            }
+            made.map(KeptResource)
+        })
+        .as_ref()
+        .map(|r| &r.0)
+}
+
+/// A resource kept in a static (D3D12 resources are free-threaded).
+struct KeptResource(ID3D12Resource);
+// SAFETY: D3D12 resources may be used from any thread.
+unsafe impl Send for KeptResource {}
+// SAFETY: as above.
+unsafe impl Sync for KeptResource {}
+
 pub(crate) struct CopyRef<'a> {
     pub(crate) class: CopyClass,
     pub(crate) to: &'a ID3D12Resource,
@@ -6761,15 +6788,28 @@ impl Host {
                     len: c.len,
                 });
             }
+            let zeros = if up.iter().any(|send| send.tail > 0) { zeros(self) } else { None };
             for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                 copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    class,
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
                     at: 0,
                     len: send.len,
                 });
+                // A recycled copy's tail: zeros, copied on the card.
+                if let (true, Some(z)) = (send.tail > 0, zeros) {
+                    copies.push(CopyRef {
+                        class,
+                        to: &send.copy.buffer,
+                        from: z,
+                        offset: 0,
+                        at: send.len,
+                        len: send.tail,
+                    });
+                }
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -6873,17 +6913,30 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            let zeros = if up.iter().any(|send| send.tail > 0) { zeros(self) } else { None };
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                copies.push(CopyUp {
+                    class,
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
                     at: 0,
                     len: send.len,
-                })
-                .collect();
+                });
+                // A recycled copy's tail: zeros, copied on the card.
+                if let (true, Some(z)) = (send.tail > 0, zeros) {
+                    copies.push(CopyUp {
+                        class,
+                        to: send.copy.buffer.clone(),
+                        from: z.clone(),
+                        offset: 0,
+                        at: send.len,
+                        len: send.tail,
+                    });
+                }
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
