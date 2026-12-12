@@ -319,6 +319,8 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        // The log lines queued so far are written first (at most 2 s).
+        larp_core::logging::flush();
     }
     host::terminate_process(process, code)
 }

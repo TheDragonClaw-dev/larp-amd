@@ -52,6 +52,8 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
+    // The log lines queued before it first (`larp_core::logging`: at most 2 s).
+    larp_core::logging::flush();
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
@@ -463,6 +465,8 @@ unsafe fn thrown(p: &[usize]) -> String {
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+    // The log lines queued before the crash first (`larp_core::logging`: at most 2 s).
+    larp_core::logging::flush();
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
