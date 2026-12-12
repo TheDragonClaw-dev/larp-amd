@@ -13653,6 +13653,14 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // Present no larger than the monitor (`present_max`, `present_size`): the console
+        // build's interface plane is 3840x2160 whatever mode it is given, so on a 1080p panel
+        // the swap chain was made at 4K and the desktop downscaled every frame. A picture
+        // bigger than the monitor is drawn into a swap chain of the monitor's size through
+        // `planes`' stretch sampler - the path below for a picture and a buffer of different
+        // sizes - instead of copied 1:1 into a 4K back buffer.
+        let (width, height) =
+            if crate::dxgi::monitor_size_on() { present_size((width, height), present_max()) } else { (width, height) };
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
@@ -13887,6 +13895,12 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        // The largest size the swap chain may have: the monitor this window is on, so a
+        // picture bigger than it is drawn down into the back buffers instead of copied
+        // 1:1 at its own (larger) size and downscaled by the desktop.
+        let (max_w, max_h) = monitor_size(hwnd).unwrap_or_else(crate::dxgi::display_size);
+        PRESENT_MAX.store(((max_w as u64) << 32) | max_h as u64, Ordering::Relaxed);
+        tracing::info!(width = max_w, height = max_h, "present: no larger than the monitor");
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -14028,6 +14042,58 @@ impl Host {
     }
 }
 
+/// The size to present `picture` at on a monitor of `display` pixels: the picture
+/// itself, or the monitor's size where the picture is larger. The console build
+/// presents its interface plane at 3840x2160 whatever mode it is given, so on a
+/// smaller panel the swap chain would otherwise be made at the plane's size and the
+/// desktop would downscale every frame.
+fn present_size(picture: (u32, u32), display: (u32, u32)) -> (u32, u32) {
+    if picture.0 > display.0 || picture.1 > display.1 {
+        display
+    } else {
+        picture
+    }
+}
+
+#[cfg(test)]
+mod present_size_tests {
+    use super::present_size;
+
+    #[test]
+    fn clamps_only_a_picture_larger_than_the_monitor() {
+        // The console's 4K interface plane on a 1080p panel.
+        assert_eq!(present_size((3840, 2160), (1920, 1080)), (1920, 1080));
+        // Already the monitor's size: untouched (the 4K-panel case).
+        assert_eq!(present_size((3840, 2160), (3840, 2160)), (3840, 2160));
+        // Smaller than the monitor: untouched.
+        assert_eq!(present_size((1920, 1080), (2560, 1440)), (1920, 1080));
+        // One axis larger is enough.
+        assert_eq!(present_size((3440, 1440), (2560, 1440)), (2560, 1440));
+        // A 720p picture on a 1080p panel keeps its own size.
+        assert_eq!(present_size((1280, 720), (1920, 1080)), (1280, 720));
+    }
+}
+
+/// The size of the monitor `hwnd` is on, in pixels: the swap chain is made for it.
+/// `None` where the monitor cannot be named (the caller falls back to the display the
+/// console reports).
+fn monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // SAFETY: the monitor is looked up from a live window; `info` is plain data that
+    // lives past the call.
+    unsafe {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        (r.right > r.left && r.bottom > r.top).then(|| ((r.right - r.left) as u32, (r.bottom - r.top) as u32))
+    }
+}
+
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
 fn title_window() -> Option<HWND> {
@@ -14053,6 +14119,22 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The largest size to present at, `(width << 32) | height`: the monitor the swap
+/// chain's window is on, filled in when the swap chain is made. `0` until then, and
+/// where the monitor cannot be named ([`crate::dxgi::display_size`] answers).
+static PRESENT_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The largest size to present at: [`PRESENT_MAX`], or the display the console
+/// reports while the swap chain has not been made yet.
+fn present_max() -> (u32, u32) {
+    let packed = PRESENT_MAX.load(Ordering::Relaxed);
+    if packed == 0 {
+        crate::dxgi::display_size()
+    } else {
+        ((packed >> 32) as u32, packed as u32)
+    }
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
