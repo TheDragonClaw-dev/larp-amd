@@ -12385,7 +12385,8 @@ impl Host {
         // bigger than the monitor is drawn into a swap chain of the monitor's size through
         // `planes`' stretch sampler - the path below for a picture and a buffer of different
         // sizes - instead of copied 1:1 into a 4K back buffer.
-        let (width, height) = present_size((width, height), present_max());
+        let (width, height) =
+            if crate::dxgi::monitor_size_on() { present_size((width, height), present_max()) } else { (width, height) };
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)

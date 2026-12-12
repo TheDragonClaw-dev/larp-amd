@@ -234,9 +234,26 @@ pub(crate) fn display_size() -> (u32, u32) {
     })
 }
 
+/// The host monitor's size is reported to the title and the swap chain is
+/// made no larger than the monitor (larp-amd PR #144, tried here):
+/// `LARP_TRY_MONITOR_SIZE=0` (or `off`) turns both off, as before (3840x2160
+/// reported, the swap chain at the picture's size). Read once.
+pub(crate) fn monitor_size_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TRY_MONITOR_SIZE")
+            .is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"));
+        tracing::info!(on, "display: the monitor's size reported and presented at (PR #144, LARP_TRY_MONITOR_SIZE)");
+        on
+    })
+}
+
 /// The host display's size: `LARP_DISPLAY_SIZE` (`WxH`), else the primary
 /// monitor's, as the system reports it to this DPI-aware process.
 fn host_display_size() -> Option<(u32, u32)> {
+    if !monitor_size_on() {
+        return None;
+    }
     if let Ok(text) = std::env::var("LARP_DISPLAY_SIZE") {
         let text = text.trim().to_ascii_lowercase();
         let (width, height) = text.split_once('x')?;
