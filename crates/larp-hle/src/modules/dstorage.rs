@@ -1072,7 +1072,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => decoding(|| stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables)))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1083,8 +1083,88 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    decoding(|| {
+        let _zone = larp_tracy::zone!("dstorage: inflate");
+        stats::timed(Phase::Inflate, || inflate_into(source, out))
+    })
+}
+
+/// How many storage workers decode (zlib inflate, BCPack unpack) at once,
+/// at below-normal priority; `None`: no cap, normal priority.
+///
+/// Experimental switch `LARP_EXP_DECODE_SLOTS` (read once; `options.ini`
+/// `exp_decode_slots`):
+/// - unset or `1` (on, the default): at most `LARP_DSTORAGE_DECODES`
+///   decodes at once (`options.ini` `dstorage_decodes`; 1 to 32, default a
+///   third of the CPU's threads, 1 to 8: 4 on 12 threads, 2 on 8, 1 on 4),
+///   each at below-normal priority;
+/// - `0` or `off`: every worker decodes when it gets there, at its own
+///   priority, as before.
+fn decode_slots() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if std::env::var("LARP_EXP_DECODE_SLOTS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")) {
+            return None;
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let n = std::env::var("LARP_DSTORAGE_DECODES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default_decodes(threads), |n| n.clamp(1, 32));
+        tracing::info!(slots = n, "dstorage: decodes at once (LARP_EXP_DECODE_SLOTS, LARP_DSTORAGE_DECODES)");
+        Some(n)
+    })
+}
+
+/// The default decodes at once on a CPU of `threads` hardware threads: a
+/// third of them, 1 to 8.
+fn default_decodes(threads: usize) -> usize {
+    (threads / 3).clamp(1, 8)
+}
+
+static DECODING: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// Runs a decode (CPU work only: no lock of the layer's is held in it) in
+/// one of [`decode_slots`] slots, at below-normal priority.
+///
+/// The title is CPU-bound. In a gunfight, frames over 80 ms had the
+/// storage workers busy on 3.75 threads at once against 0.81 in normal
+/// frames, and the title's recording threads on 3.46 against 4.95: a
+/// streaming burst (aiming brings in higher-detail models and textures)
+/// crowded the title's threads, whose phases stretched to 60-160 ms. A
+/// burst now queues here and its detail lands a little later instead.
+/// Only the decode is lowered, not the whole worker: a worker holds the
+/// layer's locks elsewhere (the texture registry, the handles), and a
+/// low-priority holder of a lock a title thread waits for would stall it
+/// (Windows lends no priority to a lock's holder).
+fn decoding<R>(f: impl FnOnce() -> R) -> R {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    let Some(slots) = decode_slots() else { return f() };
+    let (lock, freed) = &DECODING;
+    let mut taken = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *taken >= slots {
+        taken = freed.wait(taken).unwrap_or_else(|e| e.into_inner());
+    }
+    *taken += 1;
+    drop(taken);
+    // SAFETY: plain calls on this thread's own pseudo handle.
+    let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    /// Gives the priority and the slot back, however the decode ends.
+    struct Release(i32);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            unsafe { SetThreadPriority(GetCurrentThread(), self.0) };
+            let (lock, freed) = &DECODING;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            freed.notify_one();
+        }
+    }
+    let _release = Release(before);
+    f()
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1374,6 +1454,13 @@ pub(crate) fn module() -> HleModule {
 mod queue_tests {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
+
+    /// The default number of decodes at once follows the CPU, never 0.
+    #[test]
+    fn decodes_at_once_follow_the_cpu() {
+        let got: Vec<usize> = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64].map(default_decodes).to_vec();
+        assert_eq!(got, [1, 1, 1, 2, 2, 4, 5, 8, 8, 8]);
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.
