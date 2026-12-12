@@ -132,6 +132,12 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// The kind of `crate::copypool` buffer this copy's is, given back there
+    /// at the copy's drop; `None`: not pooled.
+    pooled: Option<crate::copypool::Kind>,
+    /// The buffer came from the pool: not new, so a card buffer holds
+    /// another copy's bytes, not zeros.
+    recycled: bool,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -1485,6 +1491,16 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+        // The buffer to the pool, which takes it in once nothing else holds
+        // it (no slot, list or retirement: no unfinished submission names
+        // it).
+        if let Some(kind) = self.pooled
+            && self.card.is_none()
+            && !window
+        {
+            let alone = crate::host::references(&self.buffer) == 1;
+            crate::copypool::give(kind, self.len.next_multiple_of(1 << 16), self.buffer.clone(), self.data, alone);
+        }
     }
 }
 
@@ -1654,6 +1670,9 @@ pub(crate) fn memory_line() {
     let next = NEXT.load(Ordering::Relaxed);
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
+    }
+    if let Some(line) = crate::copypool::line() {
+        tracing::info!("{line}");
     }
     let windows = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1959,6 +1978,8 @@ impl Shadow {
             lines: None,
             uploaded: None,
             readback: None,
+            pooled: None,
+            recycled: false,
             held: Default::default(),
         }
     }
@@ -2157,6 +2178,17 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
+    /// Bytes past `len` that a buffer object's copy whose buffer came from
+    /// the pool (`crate::copypool`) has zeroed at its first upload, to the
+    /// buffer's end (`len` on 64 KiB). A shader may read past the object's
+    /// last byte up to there ([`Shadow::room`]); a new buffer holds zeros
+    /// there, a recycled one the last copy's bytes. The card copies the
+    /// zeros (`Host`'s zeroed buffer, [`OwnedSend::tail`]): the upload
+    /// carries the object's bytes only.
+    fn first_tail(&self) -> u64 {
+        first_tail_of(self.len, self.recycled && self.uploaded.is_some())
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
     /// object this is the copy of.
     #[cfg(feature = "diagnostics")]
@@ -2171,13 +2203,21 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        // A buffer given back by a dropped copy, or made ahead.
+        let pooled = if FRESH_ONLY.get() { None } else { crate::copypool::take(crate::copypool::Kind::Card, size) };
+        let recycled = pooled.is_some();
+        let buffer = match pooled {
+            Some((buffer, _)) => buffer,
+            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.pooled = Some(crate::copypool::Kind::Card);
+        shadow.recycled = recycled;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -3761,6 +3801,10 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Bytes after `len` to zero in `copy`, a recycled copy's first upload
+    /// ([`Shadow::first_tail`]): the caller copies them from `Host`'s zeroed
+    /// buffer, in the same batch.
+    pub(crate) tail: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -3937,7 +3981,8 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    let tail = if matches!(why, Upload::First) { shadow.first_tail() } else { 0 };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4541,6 +4586,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
+                            // A recycled buffer holds another copy's
+                            // bytes, not a new buffer's zeros: with no
+                            // first upload, the copy is made again new.
+                            None if copy.uploaded.is_some() && copy.recycled => {
+                                lost(copy);
+                                FRESH_ONLY.set(true);
+                                let again = lookup(address, len, end);
+                                FRESH_ONLY.set(false);
+                                return again;
+                            }
                             None => no_memory = true,
                         }
                         continue;
@@ -4579,6 +4634,18 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             return Some(copy);
         }
     }
+}
+
+/// [`Shadow::first_tail`]: for a recycled buffer object's copy, its buffer
+/// ([`Shadow::uploaded_copy`], `len` on 64 KiB) past `len`; else nothing.
+fn first_tail_of(len: u64, recycled_object: bool) -> u64 {
+    if recycled_object { len.next_multiple_of(1 << 16) - len } else { 0 }
+}
+
+thread_local! {
+    /// This thread's copies are made new, not from the pool (`lookup`, a
+    /// recycled copy with no first upload).
+    static FRESH_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A copy [`lookup`] made and did not store, let go with no lock of the
@@ -4637,7 +4704,14 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    // Below `CARD_LEAST` (no card buffer then: `card_for`), a buffer given
+    // back by a dropped copy and zeroed since, or made ahead.
+    let pooled = (size < CARD_LEAST).then(|| crate::copypool::take(crate::copypool::Kind::Shared, size)).flatten();
+    let from_pool = pooled.is_some();
+    let (buffer, data) = match pooled {
+        Some(made) => made,
+        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?,
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -4662,6 +4736,10 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    if size < CARD_LEAST {
+        shadow.pooled = Some(crate::copypool::Kind::Shared);
+        shadow.recycled = from_pool;
+    }
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
@@ -4910,6 +4988,17 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recycled_objects_first_upload_zeroes_to_its_buffers_end() {
+        // A new buffer's tail is zeros already.
+        assert_eq!(first_tail_of(100, false), 0);
+        // A recycled one's holds the last copy's bytes: zeroed to the
+        // buffer's end (the object's length on 64 KiB).
+        assert_eq!(first_tail_of(100, true), (1 << 16) - 100);
+        assert_eq!(first_tail_of((1 << 16) + 1, true), (1 << 16) - 1);
+        assert_eq!(first_tail_of(1 << 16, true), 0);
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.
