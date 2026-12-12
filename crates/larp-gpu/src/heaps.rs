@@ -32,7 +32,8 @@
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
 //! for it, so that pieces gather in few heaps and the others empty. A heap
 //! with every piece free is released, but for one spare of each kind kept
-//! empty for the next buffers: made and let go every frame, they would
+//! empty for the next buffers (two of card heaps while they are made
+//! ahead, [`spares`]): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary, also while the card's
 //! use is past the layer's target, where it stays on a small card. So
 //! memory the reserved buffers give back is the card's again, but for one
@@ -41,6 +42,19 @@
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
+//!
+//! **Made ahead** (experimental, [`ahead`]). Making a heap can take the
+//! driver tens of milliseconds (an upload heap 75 ms; card heaps 3-6 ms in
+//! one session, 43-99 ms in others), and the thread whose take found no room
+//! waited for it: a disk worker's detile, or the title's recording thread
+//! inside a ray tracing structure's rehydration, with the other recording
+//! threads and the submissions standing still meanwhile. So once a kind's
+//! free room falls under half a heap, the next heap is made on a thread of
+//! its own ([`make_ahead`]) and installed empty; a take only makes one itself
+//! when that is still not done. Card heaps are kept a heap and a half ahead
+//! (four were once made on the title's threads within 2.3 s at a city
+//! entry), only while the card's budget allows ([`card_has_room`]), and a
+//! take that still makes one says so.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
@@ -117,8 +131,8 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// private data), heaps released, heaps made ahead.
+static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -160,12 +174,178 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            let heap = h.heap.clone();
+            let short = short_of_room(kind, pool);
+            drop(pools);
+            if short {
+                make_ahead(device, kind);
+            }
+            return Some((heap, i, at));
         }
         if pool.refused {
             return None;
         }
     }
+    // No room: made here, on the taking thread (for a card heap often the
+    // title's recording thread, in a ray tracing structure's build). With the
+    // heaps made ahead, said, with why none was ready.
+    let began = std::time::Instant::now();
+    let heap = make_heap(device, kind)?;
+    let took = began.elapsed();
+    TAKER_MADE[kind as usize].fetch_add(1, Ordering::Relaxed);
+    if kind == Kind::Card && ahead(kind) {
+        said_taker_made(took, &std::panic::Location::caller().to_string());
+    }
+    let number = install(kind, &heap, len);
+    if ahead(kind) {
+        make_ahead(device, kind);
+    }
+    Some((heap, number, 0))
+}
+
+/// Which heaps are made ahead of need ([`make_ahead`]). Experimental switch
+/// `LARP_EXP_HEAPS_AHEAD` (read once; `options.ini` `exp_heaps_ahead`):
+/// - unset or `1` (on, the default): every kind. Heaps in the PC's memory
+///   (upload, read-back, shared) are made once a kind's free room falls under
+///   half a heap; card heaps are kept a heap and a half ahead while the
+///   card's budget allows, and two empty ones are kept;
+/// - `pc`: only heaps in the PC's memory; card heaps as before;
+/// - `0` or `off`: none; a take that finds no room makes the heap itself, as
+///   before.
+///
+/// A heap made ahead is 128 MiB more committed (or of the card's memory)
+/// before it is needed.
+fn ahead(kind: Kind) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ahead {
+        Off,
+        Pc,
+        All,
+    }
+    static AHEAD_OF: std::sync::OnceLock<Ahead> = std::sync::OnceLock::new();
+    let mode = *AHEAD_OF.get_or_init(|| {
+        let mode = match std::env::var("LARP_EXP_HEAPS_AHEAD").map(|v| v.trim().to_ascii_lowercase()) {
+            Ok(v) if v == "0" || v == "off" => Ahead::Off,
+            Ok(v) if v == "pc" => Ahead::Pc,
+            _ => Ahead::All,
+        };
+        let said = match mode {
+            Ahead::Off => "off",
+            Ahead::Pc => "heaps in the PC's memory only",
+            Ahead::All => "all kinds",
+        };
+        tracing::info!("heaps: made ahead of need (LARP_EXP_HEAPS_AHEAD): {said}");
+        mode
+    });
+    match mode {
+        Ahead::Off => false,
+        Ahead::Pc => kind != Kind::Card,
+        Ahead::All => true,
+    }
+}
+
+/// Heaps a take made itself (no room, none made ahead), by kind.
+static TAKER_MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Times a card heap was not made ahead because the card's budget did not
+/// allow it ([`card_has_room`]).
+static BUDGET_SAID_NO: AtomicU64 = AtomicU64::new(0);
+
+/// Empty heaps a kind keeps ([`put_back`]): two for card heaps while they
+/// are made two ahead ([`short_of_room`]), one otherwise.
+fn spares(kind: usize) -> usize {
+    if kind == Kind::Card as usize && ahead(Kind::Card) { 2 } else { 1 }
+}
+
+/// A take made a card heap itself: said (at most once a second), with the
+/// card's figures and why none was made ahead, so a run's log tells a
+/// budget refusal from a burst that outran the heaps made ahead.
+fn said_taker_made(took: std::time::Duration, at: &str) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|l| l.elapsed() < std::time::Duration::from_secs(1)) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    drop(last);
+    let free: u64 = pools()[Kind::Card as usize].heaps.iter().flatten().map(|h| h.free_bytes).sum();
+    let figures = crate::cardmem::figures();
+    tracing::info!(
+        ms = took.as_secs_f64() * 1e3,
+        at,
+        free_mb = free >> 20,
+        used_mb = figures.as_ref().map(|f| f.used >> 20),
+        budget_mb = figures.as_ref().map(|f| f.budget >> 20),
+        made_by_takes = TAKER_MADE[Kind::Card as usize].load(Ordering::Relaxed),
+        budget_said_no = BUDGET_SAID_NO.load(Ordering::Relaxed),
+        made_ahead = COUNT[4].load(Ordering::Relaxed),
+        "heaps: a card heap was made by the take that needed it (none ready ahead)"
+    );
+}
+
+/// Free room under which a heap of a kind in the PC's memory is made ahead,
+/// on a thread of its own ([`make_ahead`]).
+const AHEAD: u64 = HEAP / 2;
+
+/// One heap made ahead at a time, per kind.
+static MAKING_AHEAD: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+
+/// Whether `pool`, of `kind`, has so little room left that a heap is made
+/// ahead ([`ahead`]). Heaps in the PC's memory: under half a heap free. Card
+/// heaps: under a heap and a half free (two made ahead in turn), and only
+/// while the card's use with one more stays within its budget. That is the
+/// budget, not the layer's lower target: a take makes the card heap it needs
+/// whatever the budget, so holding back at the target only moved the making
+/// onto the title's threads (four in 2.3 s at a city entry, 43-72 ms each).
+fn short_of_room(kind: Kind, pool: &Pool) -> bool {
+    let free: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
+    match kind {
+        _ if pool.refused || !ahead(kind) => false,
+        Kind::Card => {
+            if free >= HEAP + AHEAD {
+                return false;
+            }
+            let room = card_has_room();
+            if !room {
+                BUDGET_SAID_NO.fetch_add(1, Ordering::Relaxed);
+            }
+            room
+        }
+        _ => free < AHEAD,
+    }
+}
+
+/// Whether the card's use with one more heap stays within its budget; with
+/// no figures, it does.
+fn card_has_room() -> bool {
+    crate::cardmem::figures().is_none_or(|f| f.used + HEAP <= f.budget)
+}
+
+/// Makes a heap of `kind` on a thread of its own and installs it empty,
+/// unless one is being made already or there is room enough by then: so
+/// that the take that would have run out of room finds it, instead of
+/// making one itself.
+fn make_ahead(device: &ID3D12Device, kind: Kind) {
+    if MAKING_AHEAD[kind as usize].swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let device = device.clone();
+    let spawned = std::thread::Builder::new().name("larp-heaps-ahead".into()).spawn(move || {
+        // Until there is room enough (card heaps: two in turn).
+        while short_of_room(kind, &pools()[kind as usize]) {
+            let Some(heap) = make_heap(&device, kind) else { break };
+            install(kind, &heap, 0);
+            COUNT[4].fetch_add(1, Ordering::Relaxed);
+        }
+        MAKING_AHEAD[kind as usize].store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        MAKING_AHEAD[kind as usize].store(false, Ordering::Release);
+    }
+}
+
+/// A new heap of `kind`, made with no lock held; `None` (and the kind
+/// refused from then on) if the driver makes none.
+fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -197,6 +377,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::host::name(&heap, || "a heap of placed buffers".into());
+    Some(heap)
+}
+
+/// Installs `heap` in its kind's table, in a free number looked for under
+/// the lock, with a first piece of `len` bytes at 0 taken (none: 0); its
+/// number.
+fn install(kind: Kind, heap: &ID3D12Heap, len: u64) -> usize {
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
@@ -204,7 +391,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
+    match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
             i
@@ -213,8 +400,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.push(Some(made));
             pool.heaps.len() - 1
         }
-    };
-    Some((heap, number, 0))
+    }
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -244,8 +430,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        // Card heaps made ahead keep two spares ([`spares`]), the others one.
+        let other_empty =
+            || pool.heaps.iter().enumerate().filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).count();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() >= spares(kind) {
             pool.heaps[heap].take()
         } else {
             None
@@ -448,8 +636,9 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
-/// start, pieces lost, heaps held, heaps released since the start.
-pub(crate) fn counts() -> [u64; 5] {
+/// start, pieces lost, heaps held, heaps released since the start, heaps
+/// made ahead since the start.
+pub(crate) fn counts() -> [u64; 6] {
     let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
@@ -457,5 +646,87 @@ pub(crate) fn counts() -> [u64; 5] {
         COUNT[2].load(Ordering::Relaxed),
         heaps,
         COUNT[3].load(Ordering::Relaxed),
+        COUNT[4].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+
+    fn heaps_of(kind: Kind) -> (usize, usize) {
+        let pools = pools();
+        let p = &pools[kind as usize];
+        (p.heaps.iter().flatten().count(), p.heaps.iter().flatten().filter(|h| h.empty()).count())
+    }
+
+    fn upload_heaps() -> (usize, usize) {
+        heaps_of(Kind::Upload)
+    }
+
+    fn settled() {
+        let start = std::time::Instant::now();
+        while MAKING_AHEAD.iter().any(|m| m.load(Ordering::Acquire)) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the heap made ahead");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Upload heaps run short of room: the next one is made ahead, on its
+    /// thread, so the take that needs it finds it made. Card heaps too, with
+    /// no budget figures to stop it (no host here): two ahead, and two kept
+    /// spare. With the switch on (`LARP_EXP_HEAPS_AHEAD` unset or `1`).
+    #[test]
+    fn a_heap_is_made_before_a_take_runs_short() {
+        if !ahead(Kind::Card) {
+            eprintln!("LARP_EXP_HEAPS_AHEAD is not on: skipped");
+            return;
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation.
+        if unsafe { windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.unwrap();
+        let ahead = COUNT[4].load(Ordering::Relaxed);
+        let mut taken = Vec::new();
+        // Four 32 MiB pieces fill a heap; at the third, under half a heap is left.
+        for n in 1..=4 {
+            taken.push(take(&device, Kind::Upload, MOST).expect("a piece"));
+            settled();
+            let (heaps, empty) = upload_heaps();
+            if n >= 3 {
+                assert_eq!(empty, 1, "after piece {n}: one heap made ahead, still empty ({heaps} heaps)");
+            }
+        }
+        assert!(COUNT[4].load(Ordering::Relaxed) > ahead, "a heap made ahead");
+        let before = upload_heaps().0;
+        // The fifth piece lies in the heap made ahead: no heap is made for it.
+        taken.push(take(&device, Kind::Upload, MOST).expect("a piece"));
+        assert_eq!(upload_heaps().0, before, "the take made no heap of its own");
+        settled();
+        // Card heaps: kept a heap and a half ahead, so after the first take's
+        // heap no take makes one itself.
+        let by_takes = TAKER_MADE[Kind::Card as usize].load(Ordering::Relaxed);
+        let mut cards = Vec::new();
+        for _ in 0..3 {
+            cards.push(take(&device, Kind::Card, MOST).expect("a card piece"));
+            settled();
+        }
+        assert_eq!(heaps_of(Kind::Card).1, 2, "two card heaps made ahead, still empty");
+        assert_eq!(TAKER_MADE[Kind::Card as usize].load(Ordering::Relaxed) - by_takes, 1, "only the first take made a heap");
+        for (_, number, at) in cards {
+            put_back(Kind::Card as usize, number, at, MOST);
+        }
+        settled();
+        assert_eq!(heaps_of(Kind::Card), (2, 2), "all given back: two card spares left");
+        for (_, number, at) in taken {
+            put_back(Kind::Upload as usize, number, at, MOST);
+        }
+        settled();
+        let (heaps, empty) = upload_heaps();
+        assert_eq!((heaps, empty), (1, 1), "all given back: one spare left");
+    }
 }
