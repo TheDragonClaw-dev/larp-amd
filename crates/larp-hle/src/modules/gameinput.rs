@@ -134,6 +134,40 @@ static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 /// between two polls).
 static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 
+/// When a host pad was last in use ([`now`]; 0: never).
+static PAD_IN_USE_AT: AtomicU64 = AtomicU64::new(0);
+/// How often a pad in use tells Windows someone is there.
+const PAD_IN_USE_EVERY: Duration = Duration::from_secs(1);
+
+/// A host pad pressed something or holds a stick or trigger over (a
+/// stick's drift is below [`PadState::pressed`]'s quarter). Windows counts
+/// only the keyboard and the mouse as someone being there, so with a pad in
+/// hand the display turned off, or the machine slept, mid-game. This resets
+/// the display's and the system's idle timers, at most once a second, as
+/// a key does: a pad left alone lets them run again. The screen saver
+/// takes no notice of this; the title's window turns it down instead
+/// ([`pad_used_within`], `lifecycle`).
+fn pad_in_use() {
+    use windows_sys::Win32::System::Power::{
+        ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    let now = now().max(1);
+    let last = PAD_IN_USE_AT.load(Ordering::Relaxed);
+    if last != 0 && now - last < PAD_IN_USE_EVERY.as_micros() as u64 {
+        return;
+    }
+    PAD_IN_USE_AT.store(now, Ordering::Relaxed);
+    // SAFETY: no pointers; without ES_CONTINUOUS the call only resets the
+    // idle timers and holds nothing.
+    unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+}
+
+/// A host pad was in use within `span` (to [`PAD_IN_USE_EVERY`]).
+pub(crate) fn pad_used_within(span: Duration) -> bool {
+    let at = PAD_IN_USE_AT.load(Ordering::Relaxed);
+    at != 0 && now().saturating_sub(at) < span.as_micros() as u64
+}
+
 /// What a read of a host slot with a pad feeds besides its state, for
 /// either host source: the counts of its packet number ([`HOST_PACKETS`],
 /// [`HOST_PACKET_STEPS`]), a debug line per press and release, and
@@ -157,10 +191,14 @@ impl Packets {
             HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
             HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
         }
+        let edge = down != self.down[slot];
+        if edge || pad.pressed() {
+            pad_in_use();
+        }
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
         // gives the delay below this read.
-        if down != self.down[slot] {
+        if edge {
             tracing::debug!(
                 "input edge: host slot {slot} buttons {:#06x} -> {:#06x}, triggers down (left, right) {:?} -> {:?}, \
                  packet number up {steps}",

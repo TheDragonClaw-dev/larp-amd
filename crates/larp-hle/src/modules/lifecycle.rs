@@ -234,6 +234,16 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // The screen saver goes by the keyboard and the mouse alone: with a pad
+    // in use in the last minute, the title's window (in front, which the
+    // system asks) turns it down. A pad's display and sleep timers are
+    // `gameinput::pad_in_use`'s.
+    if message == wm::WM_SYSCOMMAND
+        && wparam & 0xFFF0 == windows_sys::Win32::Graphics::Gdi::SC_SCREENSAVE as usize
+        && super::gameinput::pad_used_within(Duration::from_secs(60))
+    {
+        return 0;
+    }
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
