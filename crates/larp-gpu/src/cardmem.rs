@@ -180,6 +180,28 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// The system's budget below which a card counts as small for the defaults
+/// that hold card memory ahead of need (`crate::heaps` made ahead,
+/// `crate::copypool`'s idle cap): 10 GiB, so 8 GB cards (a budget of about
+/// 7 GB) are small and 12 GB and larger are not.
+const SMALL_CARD_BUDGET: u64 = 10 << 30;
+
+/// Whether this card is small ([`SMALL_CARD_BUDGET`]), decided once, at the
+/// first ask that has figures. Before the system reports any (no device
+/// yet) it is not, and nothing is kept, so a later ask decides.
+pub(crate) fn small_card() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&small) = SMALL.get() {
+        return small;
+    }
+    let Some(system) = figures().map(|f| f.system) else { return false };
+    *SMALL.get_or_init(|| {
+        let small = system < SMALL_CARD_BUDGET;
+        tracing::info!(budget_mib = system >> 20, small, "card memory: a small card, for the defaults that hold memory ahead");
+        small
+    })
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is

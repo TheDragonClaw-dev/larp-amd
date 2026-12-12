@@ -91,17 +91,17 @@ fn on() -> bool {
     })
 }
 
-/// The most idle bytes kept per kind: `LARP_COPY_POOL_MB`, 16 to 4096,
-/// default 128.
+/// The most idle bytes kept per kind: `LARP_COPY_POOL_MB`, 16 to 4096;
+/// unset or `default`: 128, or 64 on a small card
+/// (`crate::cardmem::small_card`, an 8 GB card).
 fn most_idle() -> u64 {
-    static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("LARP_COPY_POOL_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(128, |mb| mb.clamp(16, 4096))
-            << 20
-    })
+    // The setting is read once; the default follows the card, decided once
+    // the card's figures are known.
+    static SET: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("LARP_COPY_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.clamp(16, 4096))
+    });
+    set.unwrap_or_else(|| if crate::cardmem::small_card() { 64 } else { 128 }) << 20
 }
 
 /// The most buffers of `size` kept (ready and being zeroed).

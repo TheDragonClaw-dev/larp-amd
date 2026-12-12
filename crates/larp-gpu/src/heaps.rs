@@ -224,9 +224,14 @@ fn ahead(kind: Kind) -> bool {
     }
     static AHEAD_OF: std::sync::OnceLock<Ahead> = std::sync::OnceLock::new();
     let mode = *AHEAD_OF.get_or_init(|| {
+        // Unset or `default`: all kinds, but on a small card (`crate::cardmem::small_card`,
+        // an 8 GB card) the PC's memory only, so no empty card heaps are held ahead of
+        // need where the textures need the room most. `on` or `all`: all kinds, any card.
         let mode = match std::env::var("LARP_EXP_HEAPS_AHEAD").map(|v| v.trim().to_ascii_lowercase()) {
             Ok(v) if v == "0" || v == "off" => Ahead::Off,
             Ok(v) if v == "pc" => Ahead::Pc,
+            Ok(v) if v != "default" && !v.is_empty() => Ahead::All,
+            _ if crate::cardmem::small_card() => Ahead::Pc,
             _ => Ahead::All,
         };
         let said = match mode {
