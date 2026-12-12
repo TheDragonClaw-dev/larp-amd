@@ -534,7 +534,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
-    if h == WATER_RESOLVE {
+    if h == WATER_RESOLVE && water_fallback_on() {
         f.u64(9);
         f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
         any = true;
@@ -553,7 +553,18 @@ const WATER_FALLBACK_LOADS: &[usize] = &[
 ];
 
 pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
-    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset) && water_fallback_on()
+}
+
+/// The water resolve's fallback taps skip unwritten samples (larp-amd PR #720,
+/// tried here): `LARP_TRY_WATER_RAYS=0` (or `off`) translates the shader as
+/// before. Off leaves the rules' key as it was too, so the cached translation
+/// of before is the one used. Read once.
+fn water_fallback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_TRY_WATER_RAYS").is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"))
+    })
 }
 
 #[cfg(test)]
