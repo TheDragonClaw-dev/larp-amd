@@ -7384,6 +7384,9 @@ impl Host {
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            // A read-back on a queue of its own does not go ahead of this
+            // list (`Host::read_now`).
+            hosted.sending();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
         }
@@ -7492,7 +7495,10 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        let at = self.card_sent(crate::queues::GRAPHICS).unwrap_or(0);
+        for s in &seen {
+            s.hosted.sent_at(at);
+        }
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -7584,15 +7590,15 @@ impl Host {
     /// goes behind them, and that queue's idle stretch, if one was under
     /// way, ends here, with the card's if the other queue was idle too
     /// ([`CARD_CLOCK_US`]).
-    fn card_sent(&self, queue: usize) {
-        let Some(clock) = self.card_clock() else {
-            return;
-        };
+    fn card_sent(&self, queue: usize) -> Option<u64> {
+        let clock = self.card_clock()?;
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
+        let signalled = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) }
+            .is_ok()
+            .then_some(state.sent[queue]);
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -7602,6 +7608,7 @@ impl Host {
         }
         drop(state);
         clock.sent[queue].notify_one();
+        signalled
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -8201,12 +8208,28 @@ impl Host {
     /// the buffer's bytes. The layer's fences and submission numbers are
     /// not touched; the card's clock hears of the list as of any of ours.
     /// For `crate::mips::level_image`, on the thread that asks.
+    ///
+    /// With `after` known (where on the main graphics queue's clock the
+    /// layer's last list that named the texture ends, not 0 or
+    /// [`u64::MAX`]) and `LARP_OPT_READBACK_QUEUE` on, the copy goes to a
+    /// graphics queue of the layer's own instead, behind a wait on the
+    /// clock's fence for `after` only: the texture is in its resting state
+    /// there too, and nothing writes it after that list, so the copy need
+    /// not wait for the rest of the frame's work on the main queue.
     pub(crate) fn read_now(
         &self,
         texture: &ID3D12Resource,
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
+        after: u64,
     ) -> Option<Vec<u8>> {
+        if after != 0
+            && after != u64::MAX
+            && crate::perf_flags::opt_readback_queue()
+            && let Some(clock) = self.card_clock()
+        {
+            return self.read_on_own_queue(texture, parts, total, &clock.fences[crate::queues::GRAPHICS], after);
+        }
         struct Own {
             list: Prelude,
             fence: ID3D12Fence,
@@ -8264,6 +8287,114 @@ impl Host {
         };
         if let Err(e) = ran {
             tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+            return None;
+        }
+        let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE { Begin: 0, End: total as usize };
+        let written = D3D12_RANGE::default();
+        // SAFETY: a read-back buffer of `total` bytes the card has written
+        // and finished with; mapped for reading, copied, unmapped with
+        // nothing written.
+        unsafe {
+            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
+            buffer.Unmap(0, Some(&raw const written));
+            Some(bytes)
+        }
+    }
+
+    /// [`Host::read_now`] on a direct queue of the layer's own (made at the
+    /// first read, high priority), behind a wait for `after` on `clock` (the
+    /// main graphics queue's clock fence), with its own list, fence and
+    /// event (one such read at a time); the main queue's fences and the
+    /// card's clock are not touched. `None` (said once) where the queue
+    /// cannot be made: the caller then reads as before.
+    fn read_on_own_queue(
+        &self,
+        texture: &ID3D12Resource,
+        parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+        total: u64,
+        clock: &ID3D12Fence,
+        after: u64,
+    ) -> Option<Vec<u8>> {
+        struct Own {
+            queue: ID3D12CommandQueue,
+            list: Prelude,
+            fence: ID3D12Fence,
+            event: HANDLE,
+            sent: u64,
+        }
+        // SAFETY: D3D12 objects and an event handle, used under the lock.
+        unsafe impl Send for Own {}
+        static OWN: Mutex<Option<Option<Own>>> = Mutex::new(None);
+        let _zone = larp_tracy::zone!("mips: a level read back on the read-back queue");
+        let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+        if own.is_none() {
+            // SAFETY: plain objects of our own.
+            let made = unsafe {
+                (|| -> windows::core::Result<Own> {
+                    let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                        ..Default::default()
+                    })?;
+                    let list = self.own_pair().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+                    let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                    let event = CreateEventW(None, false, false, None)?;
+                    Ok(Own { queue, list, fence, event, sent: 0 })
+                })()
+            };
+            *own = Some(match made {
+                Ok(o) => {
+                    tracing::info!("mips: read-backs go on a graphics queue of their own (LARP_OPT_READBACK_QUEUE)");
+                    Some(o)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "mips: no queue for read-backs: they go on the main graphics queue (said once)");
+                    None
+                }
+            });
+        }
+        let Some(Some(o)) = own.as_mut() else {
+            drop(own);
+            return self.read_now(texture, parts, total, 0);
+        };
+        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
+        o.sent += 1;
+        let (queue, (allocator, list), fence, event, sent) = (&o.queue, &o.list, &o.fence, o.event, o.sent);
+        // SAFETY: the list's last run was waited for under this lock; a live
+        // texture (in its resting state, which a copy reads) and buffer,
+        // footprints inside the buffer, subresources of the texture; the
+        // queue, fence and event are ours, the clock's fence is waited on.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                for (sub, footprint) in parts {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&buffer),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+                list.Close()?;
+                queue.Wait(clock, after)?;
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                queue.Signal(fence, sent)?;
+                fence.SetEventOnCompletion(sent, event)?;
+                let _waiting = larp_tracy::zone!("wait: the card (a level read back, own queue)");
+                wait_card(event, "a level read back on the read-back queue");
+                Ok(())
+            })()
+        };
+        if let Err(e) = ran {
+            tracing::warn!(error = %e, "mips: a level could not be read back from the card on the read-back queue");
             return None;
         }
         let mut data = std::ptr::null_mut();

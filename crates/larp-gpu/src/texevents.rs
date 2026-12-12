@@ -456,6 +456,11 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// Where on the main graphics queue's clock (`Host::card_sent`) the
+    /// last list of the layer's that named it ends (`Host::mips_send`):
+    /// 0 none known, [`u64::MAX`] one being sent. A read-back on a queue of
+    /// its own waits for that much (`Host::read_now`).
+    written_at: AtomicU64,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -520,6 +525,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            written_at: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -557,6 +563,24 @@ impl Hosted {
     /// and the completion of its level set.
     pub(crate) fn drained(&self) {
         self.ready.store(true, Relaxed);
+    }
+
+    /// A list of the layer's that names it is about to go to the main
+    /// graphics queue ([`Hosted::written_at`] unknown until [`Hosted::sent_at`]).
+    pub(crate) fn sending(&self) {
+        self.written_at.store(u64::MAX, std::sync::atomic::Ordering::Release);
+    }
+
+    /// That list ends at `value` on the main graphics queue's clock (0:
+    /// not known).
+    pub(crate) fn sent_at(&self, value: u64) {
+        self.written_at.store(value, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Where the layer's last list that named it ends on the main graphics
+    /// queue's clock: 0 none known, [`u64::MAX`] one being sent.
+    pub(crate) fn written_at(&self) -> u64 {
+        self.written_at.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Diagnostics: a read of `shape`'s levels at `address` for a copy into

@@ -2289,7 +2289,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let began = std::time::Instant::now();
     let read = crate::host::host()
         .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total, hosted.written_at()));
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
