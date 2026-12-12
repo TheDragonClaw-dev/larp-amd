@@ -151,6 +151,13 @@ fn pad_in_use() {
     use windows_sys::Win32::System::Power::{
         ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
     };
+    // Off with `LARP_EXP_PAD_KEEPS_AWAKE=0` (the launcher's Experimental
+    // switch): no use is recorded, so the screen saver is not turned down
+    // either; Windows' own timeouts, as before.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_EXP_PAD_KEEPS_AWAKE").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))) {
+        return;
+    }
     let now = now().max(1);
     let last = PAD_IN_USE_AT.load(Ordering::Relaxed);
     if last != 0 && now - last < PAD_IN_USE_EVERY.as_micros() as u64 {
