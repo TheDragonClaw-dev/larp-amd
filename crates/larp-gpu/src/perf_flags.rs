@@ -47,3 +47,14 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+/// A loaded texture's level read back for title code that reads texture
+/// memory (`crate::mips::level_image`) is copied on a graphics queue of
+/// its own, behind only the layer's last list that named the texture,
+/// rather than behind everything sent to the main graphics queue
+/// (`Host::read_now`).
+#[inline]
+pub(crate) fn opt_readback_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_READBACK_QUEUE", "read-backs on a queue of their own")
+}
