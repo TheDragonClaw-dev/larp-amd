@@ -659,6 +659,26 @@ fn maker_count() -> usize {
         .map_or(default_makers(threads), |n| n.clamp(1, 8))
 }
 
+/// The texture makers' thread priority, `LARP_TEXTURE_MAKER_PRIORITY`
+/// (`options.ini` `texture_maker_priority`, read once): `below` (the
+/// default: below normal, so the title's threads go first), `normal`, or
+/// `lowest`. Below normal, a maker can be held off the processor in the
+/// middle of making a texture, and anything it holds then waits with it;
+/// at normal it competes with the title's threads. For testing which
+/// costs the frames less.
+fn maker_priority() -> windows::Win32::System::Threading::THREAD_PRIORITY {
+    use windows::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
+    let asked = std::env::var("LARP_TEXTURE_MAKER_PRIORITY").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+    let (priority, name) = match asked.as_str() {
+        "normal" => (THREAD_PRIORITY_NORMAL, "normal"),
+        "lowest" => (THREAD_PRIORITY_LOWEST, "lowest"),
+        _ => (THREAD_PRIORITY_BELOW_NORMAL, "below normal"),
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("mips: texture makers run at {name} priority (LARP_TEXTURE_MAKER_PRIORITY)"));
+    priority
+}
+
 /// The default texture makers on a CPU of `threads` hardware threads: a
 /// sixth of them, 1 to 4.
 fn default_makers(threads: usize) -> usize {
@@ -693,8 +713,8 @@ fn makers() -> Option<&'static Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>> {
                     crate::host::frame_thread();
                     // SAFETY: a plain call on this thread.
                     unsafe {
-                        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        let _ = SetThreadPriority(GetCurrentThread(), maker_priority());
                     }
                     loop {
                         let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
