@@ -956,29 +956,131 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// How many texture threads read and detile the events' bytes
+/// ([`send_late`]), and how many may help a drain ([`read_at_drain`]).
+/// One thread fell behind at bursts of new textures (the camera zooming
+/// in, a scope or binoculars: the title brings in higher-detail models and
+/// their textures at once), and the drain read what it had not reached on
+/// the submission's thread, serially: a hitch of that frame. The order the
+/// threads read in does not matter: a drain takes the uploads in event
+/// order, each read settles its own upload.
+///
+/// Experimental switch `LARP_EXP_DETILE_THREADS` (read once; `options.ini`
+/// `exp_detile_threads`):
+/// - unset or `1` (on, the default): `LARP_TEXTURE_THREADS` threads
+///   (`options.ini` `texture_threads`; 1 to 16, default a quarter of the
+///   CPU's threads, 1 to 4: 3 on 12 threads, 2 on 8, 1 on 4), and a drain
+///   with a large backlog reads it on several threads;
+/// - `0` or `off`: one texture thread, and the drain reads alone, as before.
+fn texture_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        if !detile_threads() {
+            return 1;
+        }
+        let set = std::env::var("LARP_TEXTURE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let n = set.map_or(default_texture_threads(threads), |n| n.clamp(1, 16));
+        tracing::info!(threads = n, "texture events: texture threads (LARP_EXP_DETILE_THREADS, LARP_TEXTURE_THREADS)");
+        n
+    })
+}
+
+/// Whether `LARP_EXP_DETILE_THREADS` is on ([`texture_threads`]): unless
+/// `0` or `off`.
+fn detile_threads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_EXP_DETILE_THREADS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")))
+}
+
+/// The default texture threads on a CPU of `threads` hardware threads: a
+/// quarter of them, 1 to 4.
+fn default_texture_threads(threads: usize) -> usize {
+    (threads / 4).clamp(1, 4)
+}
+
+/// Helper threads for a drain with `unread` uploads to read
+/// ([`read_at_drain`]): none with the switch off, so the drain reads alone
+/// as before (one texture thread is still [`texture_threads`]' 1 then);
+/// otherwise up to `threads`, one fewer than the uploads.
+fn drain_helpers(on: bool, threads: usize, unread: usize) -> usize {
+    if on { threads.min(unread.saturating_sub(1)) } else { 0 }
+}
+
+/// Hands `late` to the texture threads ([`texture_threads`]), started at
+/// the first one. Without a thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
+    static THREADS: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    let threads = THREADS.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+        let receive = Arc::new(Mutex::new(receive));
+        let mut started = 0;
+        for i in 0..texture_threads() {
+            let receive = receive.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    // The lock is held only to take the next upload, not over its read.
+                    let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(late) = next else { break };
+                    read_late(&late, false);
+                }
+            };
+            let name = if i == 0 { "larp-textures".to_string() } else { format!("larp-textures-{i}") };
+            match std::thread::Builder::new().name(name).spawn(work) {
+                Ok(_) => started += 1,
+                Err(e) => tracing::warn!("texture events: texture thread {i} not started: {e}"),
             }
         }
+        if started == 0 {
+            tracing::warn!("texture events: no texture thread, the drains read the textures' bytes");
+            return None;
+        }
+        Some(Mutex::new(send))
     });
-    if let Some(send) = thread {
+    if let Some(send) = threads {
         let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
     }
+}
+
+/// Unread bytes past which a drain reads its unread uploads on several
+/// threads ([`read_at_drain`]); below it, spawning them costs more than it saves.
+const DRAIN_SPREAD_BYTES: u64 = 4 << 20;
+
+/// The drain's reads of the uploads the texture threads have not finished
+/// ([`take`]). One at a time on the submission's thread, unless there are
+/// several and they hold over [`DRAIN_SPREAD_BYTES`] with the switch on: then
+/// the drain and up to [`texture_threads`] helpers take them in turn
+/// ([`drain_helpers`]). Each read settles its
+/// own upload ([`read_late`]), so any order and any thread will do; the
+/// drain still returns only once all of them are read.
+fn read_at_drain(unread: &[Arc<Late>]) {
+    let bytes: u64 = unread.iter().map(|l| l.shape.size as u64).sum();
+    let helpers = drain_helpers(detile_threads(), texture_threads(), unread.len());
+    if helpers == 0 || bytes < DRAIN_SPREAD_BYTES {
+        for late in unread {
+            read_late(late, true);
+        }
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        while let Some(late) = unread.get(next.fetch_add(1, Relaxed)) {
+            read_late(late, true);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..helpers {
+            let spawned = std::thread::Builder::new().name("larp-textures-drain".into()).spawn_scoped(s, || {
+                crate::host::frame_thread();
+                work();
+            });
+            if spawned.is_err() {
+                break;
+            }
+        }
+        work();
+    });
 }
 
 struct Arena {
@@ -3638,9 +3740,7 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
-        }
+        read_at_drain(&unread);
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
@@ -4906,5 +5006,29 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+
+    /// The default number of texture threads follows the CPU, never 0.
+    #[test]
+    fn texture_threads_follow_the_cpu() {
+        let got: Vec<usize> = [1, 2, 4, 6, 8, 12, 16, 32].map(default_texture_threads).to_vec();
+        assert_eq!(got, [1, 1, 1, 1, 2, 3, 4, 4]);
+    }
+
+    /// Off, a drain reads alone, even with its one texture thread; on, it
+    /// takes up to the texture threads as helpers, one fewer than its uploads.
+    #[test]
+    fn drain_helpers_only_with_the_switch_on() {
+        assert_eq!(drain_helpers(false, 1, 10), 0);
+        assert_eq!(drain_helpers(true, 1, 10), 1);
+        assert_eq!(drain_helpers(true, 3, 10), 3);
+        assert_eq!(drain_helpers(true, 3, 2), 1);
+        assert_eq!(drain_helpers(true, 3, 1), 0);
+        assert_eq!(drain_helpers(true, 3, 0), 0);
     }
 }
